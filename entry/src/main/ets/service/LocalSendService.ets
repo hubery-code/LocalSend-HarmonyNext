@@ -155,6 +155,9 @@ const RECEIVE_SUBDIR: string = '/LocalSend';
 const GALLERY_TIMEOUT_MS: number = 60000;
 const DOCUMENT_TIMEOUT_MS: number = 300000;
 
+/** How long a finished send result stays on the send tab before autoFinish clears it. */
+const SEND_RESULT_AUTO_DISMISS_MS: number = 3000;
+
 /**
  * The app-side controller: identity, HTTP server, discovery and the receive session
  * engine, wired together and mirrored into one snapshot for the page.
@@ -186,6 +189,8 @@ export class LocalSendService {
   private known: KnownChannel[] = [];
   private sender: Sender | null = null;
   private picked: PickedItem[] = [];
+  /** Pending auto-dismiss of the send result card; -1 while none is scheduled. */
+  private sendResultTimer: number = -1;
   private web: WebShare | null = null;
   /** Set while a browser's download request is on screen. */
   private webOffer: WebOfferContext | null = null;
@@ -950,6 +955,40 @@ export class LocalSendService {
     this.emit();
   }
 
+  /** The 完成 button of the send result card: drop the finished task and its staged selection. */
+  dismissSendResult(): void {
+    if (this.sendResultTimer !== -1) {
+      clearTimeout(this.sendResultTimer);
+      this.sendResultTimer = -1;
+    }
+    if (this.sender !== null) {
+      this.sender.dismiss();
+    }
+    this.emit();
+  }
+
+  /**
+   * A finished send must not linger as a one-tap accidental resend of the same files, so the
+   * staged selection is dropped the moment the task ends (a failed send keeps its selection for
+   * a retry), and with autoFinish the result card follows after a short pause.
+   */
+  private armSendResultDismiss(): void {
+    const task: SendTask | null = this.sender === null ? null : this.sender.current();
+    if (task === null || !task.isFinished()) {
+      return;
+    }
+    if (task.status === SendTaskStatus.SUCCESS && this.picked.length > 0) {
+      this.picked = [];
+    }
+    if (!this.autoFinishValue || this.sendResultTimer !== -1) {
+      return;
+    }
+    this.sendResultTimer = setTimeout((): void => {
+      this.sendResultTimer = -1;
+      this.dismissSendResult();
+    }, SEND_RESULT_AUTO_DISMISS_MS);
+  }
+
   private senderConfig(identity: Identity): SenderConfig {
     const credentials: ClientCredentials | null = identity.isHttps
       ? { certPem: identity.certPem, keyPem: identity.keyPem, keyPassword: identity.keyPassword }
@@ -1628,6 +1667,7 @@ export class LocalSendService {
   }
 
   private emit(): void {
+    this.armSendResultDismiss();
     const listener: ((snapshot: ServiceSnapshot) => void) | null = this.listener;
     if (listener === null) {
       return;

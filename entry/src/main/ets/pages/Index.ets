@@ -961,6 +961,15 @@ struct Index {
               .onClick((): void => {
                 service.cancelSend();
               })
+          } else {
+            Button('完成')
+              .fontSize(13)
+              .height(32)
+              .backgroundColor($r('app.color.input_fill'))
+              .fontColor($r('app.color.text'))
+              .onClick((): void => {
+                service.dismissSendResult();
+              })
           }
         }
         .width('100%')

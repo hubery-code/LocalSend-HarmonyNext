@@ -64,6 +64,16 @@ export class Sender {
     return task !== null && !task.isFinished();
   }
 
+  /** Drops a finished task so the page stops showing its result; a live send stays. */
+  dismiss(): void {
+    const task: SendTask | null = this.task;
+    if (task === null || !task.isFinished()) {
+      return;
+    }
+    this.task = null;
+    this.config.onChanged();
+  }
+
   /**
    * Starts a send and returns immediately — hashing a folder takes longer than a tap handler may
    * block, and the page follows progress through `onChanged`.
