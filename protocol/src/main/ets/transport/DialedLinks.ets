@@ -2,7 +2,7 @@ import { socket } from '@kit.NetworkKit';
 import { BusinessError } from '@kit.BasicServicesKit';
 import { ByteLink, IpFamily, PeerAddress, TransportError, tightBuffer } from './ByteLink';
 import { sha256Hex } from '../util/Digest';
-import { platformErrorCode } from '../util/Errors';
+import { platformErrorCode, describePlatformError } from '../util/Errors';
 import { getLocalIpv4Interfaces, LocalInterface } from '../util/NetIF';
 
 type DataCallback = (chunk: Uint8Array) => void;
@@ -177,7 +177,22 @@ export async function connectTcp(target: PeerAddress, timeoutMs: number): Promis
     address: { address: target.host, port: target.port, family: target.family === 'IPv6' ? 2 : 1 },
     timeout: timeoutMs
   };
-  await withTimeout(conn.connect(options), timeoutMs + 1000, `connect ${target.host}`);
+  try {
+    await withTimeout(conn.connect(options), timeoutMs + 1000, `connect ${target.host}`);
+  } catch (e) {
+    // A socket whose connect failed or was abandoned still owns a netstack handle; the scan
+    // fails hundreds of dials per pass, and leaking one each would exhaust the stack mid-run.
+    try {
+      await conn.close();
+    } catch (closeError) {
+      // The stack had already dropped it.
+    }
+    if (e instanceof TransportError) {
+      throw e;
+    }
+    throw new TransportError(describePlatformError(e as Object, `connect ${target.host}`),
+      platformErrorCode(e));
+  }
   return new TcpDialedLink(conn, target);
 }
 
@@ -238,37 +253,52 @@ function tlsBindCandidates(wildcard: string): Promise<string[]> {
 async function dialTlsOnce(target: PeerAddress, credentials: ClientCredentials | null,
   timeoutMs: number, bindAddress: string | null): Promise<ByteLink> {
   const conn: socket.TLSSocket = socket.constructTLSSocketInstance();
-  const secureOptions: socket.TLSSecureOptions = {
-    protocols: [socket.Protocol.TLSv12, socket.Protocol.TLSv13],
-    useRemoteCipherPrefer: true
-  };
-  if (credentials !== null) {
-    secureOptions.cert = credentials.certPem;
-    secureOptions.key = credentials.keyPem;
-    secureOptions.password = credentials.keyPassword;
-  }
-  const address: socket.NetAddress = {
-    address: target.host,
-    port: target.port,
-    family: target.family === 'IPv6' ? 2 : 1
-  };
-  if (bindAddress !== null) {
-    try {
-      await conn.bind({ address: bindAddress, port: 0 });
-    } catch (e) {
-      const error: BusinessError = e as BusinessError;
-      throw new TransportError(`tls bind failed: ${error.message}`, error.code);
+  try {
+    const secureOptions: socket.TLSSecureOptions = {
+      protocols: [socket.Protocol.TLSv12, socket.Protocol.TLSv13],
+      useRemoteCipherPrefer: true
+    };
+    if (credentials !== null) {
+      secureOptions.cert = credentials.certPem;
+      secureOptions.key = credentials.keyPem;
+      secureOptions.password = credentials.keyPassword;
     }
+    const address: socket.NetAddress = {
+      address: target.host,
+      port: target.port,
+      family: target.family === 'IPv6' ? 2 : 1
+    };
+    if (bindAddress !== null) {
+      try {
+        await conn.bind({ address: bindAddress, port: 0 });
+      } catch (e) {
+        const error: BusinessError = e as BusinessError;
+        throw new TransportError(`tls bind failed: ${error.message}`, error.code);
+      }
+    }
+    const options: socket.TLSConnectOptions = {
+      address: address,
+      secureOptions: secureOptions,
+      ALPNProtocols: ['http/1.1'],
+      skipRemoteValidation: true,
+      timeout: timeoutMs
+    };
+    await withTimeout(conn.connect(options), timeoutMs + 1000, `tls connect ${target.host}`);
+    return new TlsDialedLink(conn, target);
+  } catch (e) {
+    // A TLS socket whose dial failed or was abandoned still owns a netstack handle; one scan
+    // fails hundreds of dials, and leaking one each would exhaust the stack mid-run.
+    try {
+      await conn.close();
+    } catch (closeError) {
+      // The stack had already dropped it.
+    }
+    if (e instanceof TransportError) {
+      throw e;
+    }
+    throw new TransportError(describePlatformError(e as Object, `tls dial ${target.host}`),
+      platformErrorCode(e));
   }
-  const options: socket.TLSConnectOptions = {
-    address: address,
-    secureOptions: secureOptions,
-    ALPNProtocols: ['http/1.1'],
-    skipRemoteValidation: true,
-    timeout: timeoutMs
-  };
-  await withTimeout(conn.connect(options), timeoutMs + 1000, `tls connect ${target.host}`);
-  return new TlsDialedLink(conn, target);
 }
 
 function delayPromise(ms: number): Promise<void> {
