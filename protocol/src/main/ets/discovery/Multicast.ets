@@ -1,6 +1,6 @@
 import { socket } from '@kit.NetworkKit';
 import { util } from '@kit.ArkTS';
-import { DEFAULT_MULTICAST_GROUP, DEFAULT_MULTICAST_GROUP_V6 } from '../wire/Constants';
+import { DEFAULT_MULTICAST_GROUP, DEFAULT_MULTICAST_GROUP_V6, SCAN_MAX_INTERFACES } from '../wire/Constants';
 import { Dto, WireAnnouncement } from '../wire/Dto';
 import { parseRecord } from '../wire/JsonValue';
 import { LocalInterface } from '../util/NetIF';
@@ -20,6 +20,15 @@ export type DiscoveryLogger = (message: string) => void;
 
 /** Same as the official core: announcements must not leave the local subnet. */
 const MULTICAST_TTL: number = 1;
+
+/** Membership form marker: the group address carries no port. */
+const MEMBERSHIP_NO_PORT: number = -1;
+
+/** One join recipe: where to bind, and whether the membership claims a port. */
+interface JoinAttempt {
+  bindAddress: string;
+  membershipPort: number;
+}
 
 const encoder: util.TextEncoder = new util.TextEncoder('utf-8');
 const decoder: util.TextDecoder = util.TextDecoder.create('utf-8');
@@ -63,8 +72,8 @@ export class MulticastChannel {
     sink: AnnouncementSink, log: DiscoveryLogger): Promise<MulticastChannel> {
     const resolvedGroup: string = group === null ? DEFAULT_MULTICAST_GROUP : group;
     const channel: MulticastChannel = new MulticastChannel(resolvedGroup, sink, log);
-    channel.receiver = await channel.join(false, port, resolvedGroup);
-    channel.receiverV6 = await channel.join(true, port, DEFAULT_MULTICAST_GROUP_V6);
+    channel.receiver = await channel.join(false, port, resolvedGroup, interfaces);
+    channel.receiverV6 = await channel.join(true, port, DEFAULT_MULTICAST_GROUP_V6, []);
     for (let i = 0; i < interfaces.length; i++) {
       const netIf: LocalInterface = interfaces[i];
       try {
@@ -82,23 +91,63 @@ export class MulticastChannel {
     return channel;
   }
 
-  private async join(useV6: boolean, port: number, group: string): Promise<socket.MulticastSocket | null> {
-    try {
-      const handle: socket.MulticastSocket = socket.constructMulticastSocketInstance();
-      await handle.bind({ address: useV6 ? '::' : '0.0.0.0', port: port, family: useV6 ? 2 : 1 });
-      // Several LocalSend instances on one host must all see the group traffic.
-      handle.setLoopbackMode(true);
-      handle.setMulticastTTL(MULTICAST_TTL);
-      await handle.addMembership({ address: group, port: port, family: useV6 ? 2 : 1 });
-      handle.on('message', (info: socket.SocketMessageInfo) => {
-        this.handle(info);
-      });
-      return handle;
-    } catch (e) {
-      this.log(`multicast ${useV6 ? 'ipv6' : 'ipv4'} listener unavailable: ` +
-        `${describePlatformError(e as Object, 'bind/join')}`);
-      return null;
+  /**
+   * Join one group, trying increasingly plain recipes until one works.
+   *
+   * HarmonyOS netstack reports EINVAL for a membership whose socket or address form it dislikes,
+   * without saying which: some builds refuse a membership claimed on a wildcard-bound socket, some
+   * reject the port riding along on the group address. Every failed attempt closes its socket, and
+   * loopback/TTL stay cosmetic — a refusal there must not cost the group.
+   */
+  private async join(useV6: boolean, port: number, group: string,
+    interfaces: LocalInterface[]): Promise<socket.MulticastSocket | null> {
+    const family: number = useV6 ? 2 : 1;
+    const attempts: JoinAttempt[] = [];
+    if (!useV6) {
+      for (let i = 0; i < interfaces.length && i < SCAN_MAX_INTERFACES; i++) {
+        attempts.push({ bindAddress: interfaces[i].address, membershipPort: port });
+      }
     }
+    attempts.push({ bindAddress: useV6 ? '::' : '0.0.0.0', membershipPort: port });
+    attempts.push({ bindAddress: useV6 ? '::' : '0.0.0.0', membershipPort: MEMBERSHIP_NO_PORT });
+
+    for (let i = 0; i < attempts.length; i++) {
+      const attempt: JoinAttempt = attempts[i];
+      const handle: socket.MulticastSocket = socket.constructMulticastSocketInstance();
+      try {
+        await handle.bind({ address: attempt.bindAddress, port: port, family: family });
+        // Several LocalSend instances on one host must all see the group traffic.
+        try {
+          await handle.setLoopbackMode(true);
+        } catch (e) {
+          this.log(`multicast ${useV6 ? 'ipv6' : 'ipv4'} loopback unavailable: ` +
+            `${describePlatformError(e as Object, 'setLoopbackMode')}`);
+        }
+        try {
+          await handle.setMulticastTTL(MULTICAST_TTL);
+        } catch (e) {
+          this.log(`multicast ${useV6 ? 'ipv6' : 'ipv4'} ttl unavailable: ` +
+            `${describePlatformError(e as Object, 'setMulticastTTL')}`);
+        }
+        const membership: socket.NetAddress = attempt.membershipPort === MEMBERSHIP_NO_PORT
+          ? { address: group, family: family }
+          : { address: group, port: attempt.membershipPort, family: family };
+        await handle.addMembership(membership);
+        handle.on('message', (info: socket.SocketMessageInfo): void => {
+          this.handle(info);
+        });
+        return handle;
+      } catch (e) {
+        this.log(`multicast ${useV6 ? 'ipv6' : 'ipv4'} join via ${attempt.bindAddress} failed: ` +
+          `${describePlatformError(e as Object, 'bind/join')}`);
+        try {
+          await handle.close();
+        } catch (closeError) {
+          // The stack had already dropped it.
+        }
+      }
+    }
+    return null;
   }
 
   private handle(info: socket.SocketMessageInfo): void {

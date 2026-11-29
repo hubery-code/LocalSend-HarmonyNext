@@ -76,15 +76,22 @@ export function describePlatformError(e: Object, prefix: string): string {
  * A template interpolation is not enough on this runtime: an `Error` stringifies to
  * `[object Object]`, which turns a log line into noise exactly when it matters. BusinessError
  * carries `message`/`code` rather than a usable `toString`, so both shapes are pulled out here.
+ *
+ * Caught values are not always real Errors — the runtime rejects some socket operations with
+ * plain objects — so every field is type-checked before use; a missing `message` or `name`
+ * must degrade the description, not throw out of the error path itself.
  */
 export function describeFailure(value: Object): string {
+  if (value === null || value === undefined) {
+    return 'unknown error';
+  }
   if (typeof value === 'string') {
     return value as string;
   }
   const error: Error = value as Error;
-  const message: string = error.message;
+  const message: string = typeof error.message === 'string' ? error.message : '';
   const code: number = platformErrorCode(value);
-  const name: string = error.name.length > 0 ? error.name : 'Error';
+  const name: string = typeof error.name === 'string' && error.name.length > 0 ? error.name : 'Error';
   if (code > 0) {
     return `${name}: ${message} [code=${code}]`;
   }

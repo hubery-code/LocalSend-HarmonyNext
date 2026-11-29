@@ -37,12 +37,17 @@ export class ByteQueue {
     }
   }
 
-  /** Byte at an offset from the front, or -1 when the queue is shorter. */
+  /** Byte at an offset from the front, or -1 when the queue is shorter.
+   *
+   * Offset counts from the queue front, which sits at headOffset inside the first chunk; the
+   * skip accounting must be queue-relative, or every search after a partial consume (the head
+   * split leaves headOffset > 0) reads from the chunk start instead and finds the wrong CRLF.
+   */
   byteAt(offset: number): number {
     if (offset >= this.total) {
       return -1;
     }
-    let skipped: number = this.headOffset;
+    let skipped: number = 0;
     for (let i = 0; i < this.chunks.length; i++) {
       const chunk: Uint8Array = this.chunks[i];
       const usable: number = chunk.length - (i === 0 ? this.headOffset : 0);

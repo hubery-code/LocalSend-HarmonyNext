@@ -30,6 +30,11 @@ function schemeOf(peer: WireDeviceInfo): ProtocolScheme {
   return peer.protocol === ProtocolScheme.HTTPS ? ProtocolScheme.HTTPS : ProtocolScheme.HTTP;
 }
 
+/** The other wire scheme; a scan probes a silent host on both before giving up on it. */
+function otherScheme(scheme: ProtocolScheme): ProtocolScheme {
+  return scheme === ProtocolScheme.HTTPS ? ProtocolScheme.HTTP : ProtocolScheme.HTTPS;
+}
+
 /**
  * `POST /api/localsend/v2/register` — the two-way discovery call.
  *
@@ -56,8 +61,13 @@ export async function probeRegister(host: string, port: number, scheme: Protocol
     }
     const record: Record<string, Object> | null = parseRecord(response.body);
     if (record === null) {
+      // A peer answered but the body is not the JSON the spec promises; quote a slice so the log
+      // shows whether the stream was framed wrong, compressed, or simply another protocol.
+      const body: string = response.body;
+      const snippet: string = body.length > 160 ? body.substring(0, 160) : body;
       return { host: host, port: port, scheme: scheme, response: null, certFingerprint: null,
-        error: `register ${host}:${port} -> unparseable body` };
+        error: `register ${host}:${port} -> unparseable body (status ${response.status}, ` +
+          `${body.length}B, head ${JSON.stringify(response.headText ?? '')}) ${JSON.stringify(snippet)}` };
     }
     return { host: host, port: port, scheme: scheme, response: Dto.parseInfoResponse(record),
       certFingerprint: response.peerCertFingerprint, error: null };
@@ -81,6 +91,10 @@ export async function probeAnnouncer(announcement: WireDeviceInfo, host: string,
  * Used when multicast is unavailable or blocked — which includes the emulator's NAT, so this is not
  * a dead code path for us. Concurrency and interface count are capped so a scan cannot flood a
  * weak access point.
+ *
+ * Every host is probed first with the scan's scheme, then — on failure — with the other one: peers
+ * disagree about TLS (an https desktop against an http phone is the common mixed LAN), and the scan
+ * must meet both or it silently halves the network.
  */
 export class SubnetScanner {
   private options: ProbeOptions;
@@ -123,7 +137,21 @@ export class SubnetScanner {
       workers.push((async (): Promise<void> => {
         while (queue.length > 0) {
           const host: string = queue.shift() as string;
-          onOutcome(await probeRegister(host, port, scheme, this.options));
+          const outcome: ProbeOutcome = await probeRegister(host, port, scheme, this.options);
+          if (outcome.response !== null) {
+            onOutcome(outcome);
+            continue;
+          }
+          const alternate: ProbeOutcome =
+            await probeRegister(host, port, otherScheme(scheme), this.options);
+          if (alternate.response !== null) {
+            onOutcome(alternate);
+            continue;
+          }
+          // Both modes failed; log each reason, because TLS-mode failures carry causes the
+          // plaintext probe never sees (netstack refusals, handshake alerts).
+          onOutcome(alternate);
+          onOutcome(outcome);
         }
       })());
     }

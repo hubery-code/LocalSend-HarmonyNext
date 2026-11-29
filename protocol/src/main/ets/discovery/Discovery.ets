@@ -61,6 +61,8 @@ export class Discovery {
   private burstTimers: number[] = [];
   private started: boolean = false;
   private confirmations: number = 0;
+  /** Error shapes already reported once; a /24 scan must not log two hundred dead hosts. */
+  private reportedErrors: Set<string> = new Set<string>();
   private scanning: Set<string> = new Set<string>();
   /**
    * Announcements are answered with a register request, which advertises our HTTP port. Turn this
@@ -177,7 +179,12 @@ export class Discovery {
     const response: WireInfoResponse | null = outcome.response;
     if (response === null) {
       if (outcome.error !== null) {
-        this.config.log(outcome.error);
+        // The addresses differ per host; the failure kind is what is worth one log line.
+        const shape: string = outcome.error.replace(/\d+\.\d+\.\d+\.\d+/g, '#');
+        if (!this.reportedErrors.has(shape)) {
+          this.reportedErrors.add(shape);
+          this.config.log(outcome.error);
+        }
       }
       return;
     }

@@ -15,6 +15,8 @@ export interface JsonResponse {
   /** Socket peer of the responder, used to confirm which device answered. */
   peerHost: string;
   peerCertFingerprint: string | null;
+  /** Raw head text, kept for diagnostics when a peer answers outside the expected shape. */
+  headText?: string;
 }
 
 export interface Target {
@@ -110,6 +112,8 @@ class ResponseReader {
   private ended: boolean = false;
   private head: HttpResponseHead | null = null;
   private decoder: BodyDecoder | null = null;
+  /** Head text of the last parsed response, for diagnosing peers that answer oddly. */
+  lastHeadText: string = '';
 
   constructor(link: ByteLink) {
     this.link = link;
@@ -143,7 +147,8 @@ class ResponseReader {
       if (end >= 0) {
         const headBytes: Uint8Array | null = this.queue.take(end - 4);
         this.queue.take(4);
-        const parsed: HttpResponseHead | null = headBytes === null ? null : parseResponseHead(bytesToAscii(headBytes));
+        this.lastHeadText = headBytes === null ? '' : bytesToAscii(headBytes);
+        const parsed: HttpResponseHead | null = headBytes === null ? null : parseResponseHead(this.lastHeadText);
         this.head = parsed;
         if (parsed !== null) {
           this.decoder = new BodyDecoder(framingOf(parsed.contentLength, parsed.chunked), parsed.contentLength);
@@ -230,36 +235,59 @@ export class HttpClient {
   static async requestJson(spec: RequestSpec): Promise<JsonResponse> {
     const timeout: number = spec.timeoutMs ?? 5000;
     const link: ByteLink = await dial(spec.target, spec.credentials ?? null, timeout);
-    try {
-      const headers: Map<string, string> = new Map<string, string>();
-      headers.set('host', formatAuthority(toPeer(spec.target)));
-      headers.set('connection', 'close');
-      headers.set('accept', 'application/json');
-      const body: Uint8Array | null = spec.json === undefined ? null : new util.TextEncoder('utf-8').encodeInto(spec.json);
-      if (body !== null) {
-        setHeader(headers, 'content-type', 'application/json; charset=utf-8');
-        setHeader(headers, 'content-length', `${body.length}`);
+    // Hard deadline for the exchange: a peer that accepts and then goes silent must not wedge a
+    // scan worker forever, because readHead has no idle timeout of its own. Closing the link
+    // settles any pending read through its closed callback.
+    return await HttpClient.withDeadline(link, timeout, async (): Promise<JsonResponse> => {
+      try {
+        const headers: Map<string, string> = new Map<string, string>();
+        headers.set('host', formatAuthority(toPeer(spec.target)));
+        headers.set('connection', 'close');
+        headers.set('accept', 'application/json');
+        const body: Uint8Array | null = spec.json === undefined ? null : new util.TextEncoder('utf-8').encodeInto(spec.json);
+        if (body !== null) {
+          setHeader(headers, 'content-type', 'application/json; charset=utf-8');
+          setHeader(headers, 'content-length', `${body.length}`);
+        }
+        const reader: ResponseReader = new ResponseReader(link);
+        await link.send(buildRequestHead(spec.method, spec.path, spec.query, headers));
+        if (body !== null) {
+          await link.send(body);
+        }
+        const head: HttpResponseHead | null = await reader.readHead();
+        if (head === null) {
+          throw new Error(`no response from ${spec.target.host}${spec.path}`);
+        }
+        const raw: Uint8Array = await reader.readWholeBody(1024 * 1024);
+        const response: JsonResponse = {
+          status: head.status,
+          body: raw.length === 0 ? '' : decoder.decodeToString(raw),
+          peerHost: link.peer().host,
+          peerCertFingerprint: await link.peerCertFingerprint(),
+          headText: reader.lastHeadText
+        };
+        return response;
+      } finally {
+        await link.close();
       }
-      const reader: ResponseReader = new ResponseReader(link);
-      await link.send(buildRequestHead(spec.method, spec.path, spec.query, headers));
-      if (body !== null) {
-        await link.send(body);
-      }
-      const head: HttpResponseHead | null = await reader.readHead();
-      if (head === null) {
-        throw new Error(`no response from ${spec.target.host}${spec.path}`);
-      }
-      const raw: Uint8Array = await reader.readWholeBody(1024 * 1024);
-      const response: JsonResponse = {
-        status: head.status,
-        body: raw.length === 0 ? '' : decoder.decodeToString(raw),
-        peerHost: link.peer().host,
-        peerCertFingerprint: await link.peerCertFingerprint()
-      };
-      return response;
-    } finally {
-      await link.close();
-    }
+    });
+  }
+
+  /** Races one exchange against a hard deadline, closing the link when the deadline wins. */
+  private static withDeadline<T>(link: ByteLink, deadlineMs: number, op: () => Promise<T>): Promise<T> {
+    return new Promise<T>((resolve: (value: T) => void, reject: (reason: Object) => void) => {
+      const timer: number = setTimeout(() => {
+        link.close();
+        reject(new Error(`deadline exceeded after ${deadlineMs}ms`));
+      }, deadlineMs);
+      op().then((value: T) => {
+        clearTimeout(timer);
+        resolve(value);
+      }, (reason: Object) => {
+        clearTimeout(timer);
+        reject(reason);
+      });
+    });
   }
 
   /**
