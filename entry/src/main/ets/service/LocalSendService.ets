@@ -206,6 +206,7 @@ export class LocalSendService {
   private webAutoAcceptValue: boolean = false;
   private finishedRows: FileRow[] = [];
   private finishedSender: string = '';
+  private lastProgressEmitMs: number = 0;
 
   /** Called by the page in aboutToAppear; the service never holds a UI object. */
   attach(listener: (snapshot: ServiceSnapshot) => void): void {
@@ -1543,10 +1544,12 @@ export class LocalSendService {
       decide: (context: PrepareContext): Promise<PrepareDecision> => this.askUser(context),
       verifyChecksums: (): boolean => true,
       onSessionCreated: (session: ReceiveSession): void => {
+        this.lastProgressEmitMs = 0;
         this.session = session;
         this.emit();
       },
       onSessionEnded: (session: ReceiveSession, reason: SessionEndReason): void => {
+        this.lastProgressEmitMs = 0;
         this.log(`session ${session.sessionId} ended: ${reason}`);
         this.session = null;
         this.collectReceived(session);
@@ -1554,11 +1557,16 @@ export class LocalSendService {
         this.emit();
       },
       onFileUpdated: (session: ReceiveSession, file: ReceivedFile): void => {
+        this.lastProgressEmitMs = 0;
         this.session = session;
         this.emit();
       },
       onProgress: (event: FileProgressEvent): void => {
-        this.emit();
+        const now: number = Date.now();
+        if (event.receivedBytes >= event.totalBytes || now - this.lastProgressEmitMs >= 100) {
+          this.lastProgressEmitMs = now;
+          this.emit();
+        }
       },
       onPrepareAborted: (sessionId: string): void => {
         this.log(`offer ${sessionId} withdrawn by the sender`);

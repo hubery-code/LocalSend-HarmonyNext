@@ -23,12 +23,16 @@ export class SaveError extends Error {
  * The file is opened with TRUNC, so a retry of the same upload replaces its own partial
  * bytes rather than appending to them.
  */
+const FILE_STAGE_SIZE: number = 256 * 1024;
+
 export class FileSink {
   readonly path: string;
   private file: fileIo.File;
   private sha: Sha256 | null;
   private written: number = 0;
   private closed: boolean = false;
+  private stage: Uint8Array = new Uint8Array(FILE_STAGE_SIZE);
+  private stageUsed: number = 0;
 
   private constructor(path: string, file: fileIo.File, sha: Sha256 | null) {
     this.path = path;
@@ -52,7 +56,16 @@ export class FileSink {
     return this.written;
   }
 
-  async write(chunk: Uint8Array): Promise<void> {
+  private async flushStage(): Promise<void> {
+    if (this.stageUsed === 0) {
+      return;
+    }
+    const slice: Uint8Array = this.stage.subarray(0, this.stageUsed);
+    this.stageUsed = 0;
+    await this.writeDirect(slice);
+  }
+
+  private async writeDirect(chunk: Uint8Array): Promise<void> {
     if (chunk.length === 0) {
       return;
     }
@@ -72,11 +85,35 @@ export class FileSink {
     if (this.sha !== null) {
       this.sha.update(chunk);
     }
+  }
+
+  async write(chunk: Uint8Array): Promise<void> {
+    if (chunk.length === 0) {
+      return;
+    }
+    if (this.stageUsed + chunk.length <= FILE_STAGE_SIZE) {
+      this.stage.set(chunk, this.stageUsed);
+      this.stageUsed += chunk.length;
+      this.written += chunk.length;
+      if (this.stageUsed === FILE_STAGE_SIZE) {
+        await this.flushStage();
+      }
+      return;
+    }
+    await this.flushStage();
+    if (chunk.length >= FILE_STAGE_SIZE) {
+      await this.writeDirect(chunk);
+      this.written += chunk.length;
+      return;
+    }
+    this.stage.set(chunk, 0);
+    this.stageUsed = chunk.length;
     this.written += chunk.length;
   }
 
   /** Flushes, hashes what was written and closes. Null when this file is not checksummed. */
   async finish(): Promise<string | null> {
+    await this.flushStage();
     // digest() finalizes the accumulator, so it must happen before the handle goes away but
     // after the last write; a failed close must not mask a write error.
     const digest: string | null = this.sha === null ? null : await this.sha.digestHexLower();
@@ -88,6 +125,7 @@ export class FileSink {
     if (this.closed) {
       return;
     }
+    this.stageUsed = 0;
     this.closed = true;
     try {
       await fileIo.close(this.file);
