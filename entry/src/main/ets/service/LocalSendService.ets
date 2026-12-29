@@ -1424,28 +1424,28 @@ export class LocalSendService {
       this.log(`保存超时: ${target.name}`);
       // The file manager creates the destination as an empty file and only then answers us, so
       // giving up here would leave 0 bytes behind. Finish the copy whenever it does answer.
-      work.then((late: string[]): void => {
-        this.finishDocumentSave(target, onSaved, late);
+      work.then((late: string[]): Promise<void> => {
+        return this.finishDocumentSave(target, onSaved, late);
       }).catch((error: Object): void => {
         this.log(`保存失败: ${target.name}: ${describeFailure(error)}`);
       });
       return;
     }
-    this.finishDocumentSave(target, onSaved, picked);
+    await this.finishDocumentSave(target, onSaved, picked);
   }
 
-  private finishDocumentSave(target: SaveTarget, onSaved: () => void, picked: string[]): void {
+  private async finishDocumentSave(target: SaveTarget, onSaved: () => void, picked: string[]): Promise<void> {
     if (picked.length === 0) {
       this.log(`保存已取消: ${target.name}`);
       return;
     }
     try {
-      const destination: fs.File = fs.openSync(picked[0],
+      const destination: fs.File = await fs.open(picked[0],
         fs.OpenMode.READ_WRITE | fs.OpenMode.CREATE | fs.OpenMode.TRUNC);
       try {
-        fs.copyFileSync(target.path, destination.fd);
+        await fs.copyFile(target.path, destination.fd);
       } finally {
-        fs.closeSync(destination);
+        await fs.close(destination);
       }
       onSaved();
       this.log(`已保存: ${target.name}`);
